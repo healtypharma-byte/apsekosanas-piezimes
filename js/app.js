@@ -1,12 +1,13 @@
 // Apsekošanas piezīmju lietotne: saskarne un maršruti.
-// Maršruti: #/  ·  #/s/<id>/<cilne>  ·  #/s/<id>/n/<piezīmesId>
+// Maršruti: #/  ·  #/s/<id>/<cilne>  ·  #/s/<id>/n/<piezīmesId>  ·  #/s/<id>/f/<mapesId>
 
 import * as db from './db.js';
 import { CHAPTERS, GENERAL_FIELDS, CONDITIONS, itemByNr, conditionById, compareNr } from './template.js';
-import { compressImage } from './photos.js';
+import { compressImage, FOLDER_MAX_SIDE } from './photos.js';
 import { buildReport, fmtDate, fileBase } from './report.js';
 import { buildDocx } from './docx.js';
 import { printReport } from './pdf.js';
+import { ROOT, ensureFolders, saveTemplate, cleanName, nameTaken, folderPhotos, buildPackage } from './folders.js';
 
 const $app = document.getElementById('app');
 const $title = document.getElementById('title');
@@ -14,7 +15,7 @@ const $back = document.getElementById('back');
 const $saved = document.getElementById('saved');
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const today = () => new Date().toISOString().slice(0, 10);
+const today = () => new Date().toLocaleDateString('sv-SE'); // vietējais datums GGGG-MM-DD
 let objectUrls = [];
 let onLeave = null; // izsauc pirms maršruta maiņas (piem., tukšas piezīmes dzēšanai)
 
@@ -41,6 +42,7 @@ function flashSaved() {
 function debounce(fn, ms = 400) {
   let t;
   const wrapped = (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+  wrapped.cancel = () => clearTimeout(t);
   wrapped.flush = (...a) => { clearTimeout(t); return fn(...a); };
   return wrapped;
 }
@@ -69,6 +71,7 @@ async function route() {
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
   try {
     if (parts[0] === 's' && parts[2] === 'n') await viewNote(parts[1], parts[3]);
+    else if (parts[0] === 's' && parts[2] === 'f') await viewFolder(parts[1], parts[3]);
     else if (parts[0] === 's') await viewSurvey(parts[1], parts[2] || 'piezimes');
     else await viewHome();
   } catch (e) {
@@ -114,7 +117,10 @@ async function viewHome() {
     const file = e.target.files[0];
     if (!file) return;
     try {
-      const s = await db.importSurvey(JSON.parse(await file.text()));
+      const data = JSON.parse(await file.text());
+      if (data?.survey?.id && await db.get('surveys', data.survey.id)
+        && !confirm('Šāda apsekošana šajā ierīcē jau ir. Aizstāt to ar failā esošo? Pašreizējās piezīmes un foto tiks izdzēsti.')) return;
+      const s = await db.importSurvey(data);
       toast('Apsekošana ievietota');
       location.hash = `#/s/${s.id}`;
     } catch (err) {
@@ -125,14 +131,14 @@ async function viewHome() {
 
 // ---------- Apsekošana ar cilnēm ----------
 
-const TABS = [['piezimes', 'Piezīmes'], ['objekts', 'Objekts'], ['kopsavilkums', 'Kopsavilkums'], ['eksports', 'Eksports']];
+const TABS = [['piezimes', 'Piezīmes'], ['foto', 'Foto'], ['objekts', 'Objekts'], ['kopsavilkums', 'Kopsavilkums'], ['eksports', 'Eksports']];
 
 async function viewSurvey(id, tab) {
   const s = await db.get('surveys', id);
   if (!s) { location.hash = '#/'; return; }
   setHeader(s.name || 'Jauna apsekošana', '#/');
   const tabs = `<nav class="tabs">${TABS.map(([k, l]) => `<a href="#/s/${id}/${k}" class="${k === tab ? 'on' : ''}">${l}</a>`).join('')}</nav>`;
-  const views = { piezimes: tabNotes, objekts: tabObject, kopsavilkums: tabSummary, eksports: tabExport };
+  const views = { piezimes: tabNotes, foto: tabFolders, objekts: tabObject, kopsavilkums: tabSummary, eksports: tabExport };
   await (views[tab] || tabNotes)(s, tabs);
 }
 
@@ -279,7 +285,13 @@ async function loadReport(s) {
 }
 
 async function tabExport(s, tabs) {
+  const folderCount = (await db.byIndex('photos', 'surveyId', s.id)).length;
   $app.innerHTML = `${tabs}
+    <div class="card">
+      <h2>Gatavā paka</h2>
+      <p class="muted">Viens ZIP fails: mape „4 Bildes” ar visām foto mapēm un Word atzinuma melnraksts. Kopā ${folderCount} foto. Tukšās mapes neiekļauj.</p>
+      <button class="btn primary block" id="pack">Eksportēt visu (ZIP ar mapēm)</button>
+    </div>
     <div class="card">
       <h2>Atskaites</h2>
       <div class="row">
@@ -298,6 +310,7 @@ async function tabExport(s, tabs) {
       <button class="btn danger" id="del">Dzēst šo apsekošanu</button>
     </div>`;
 
+  document.getElementById('pack').onclick = e => exportPackage(s, e.target);
   document.getElementById('docx').onclick = async e => {
     e.target.disabled = true;
     try {
@@ -308,8 +321,7 @@ async function tabExport(s, tabs) {
   };
   document.getElementById('pdf').onclick = async () => printReport(await loadReport(s));
   document.getElementById('json').onclick = async () => {
-    const data = await db.exportSurvey(s.id);
-    download(new Blob([JSON.stringify(data)], { type: 'application/json' }), fileBase(s) + '.json');
+    download(await db.exportSurvey(s.id), fileBase(s) + '.json');
   };
   document.getElementById('del').onclick = async () => {
     if (!confirm(`Dzēst apsekošanu „${s.name || 'bez nosaukuma'}” ar visām piezīmēm un foto? To nevar atsaukt.`)) return;
@@ -317,6 +329,203 @@ async function tabExport(s, tabs) {
     toast('Apsekošana izdzēsta');
     location.hash = '#/';
   };
+}
+
+// ---------- Foto pa mapēm ----------
+
+async function exportPackage(s, btn) {
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'Gatavo…';
+  try {
+    await ensureFolders(s);
+    const report = await loadReport(s);
+    const blob = await buildPackage(s, report, await buildDocx(report), fileBase(s),
+      (i, n) => (btn.textContent = `Gatavo ${i} / ${n}`));
+    download(blob, fileBase(s) + '.zip');
+  } catch (err) {
+    console.error(err);
+    toast('Neizdevās izveidot ZIP failu');
+  }
+  btn.disabled = false;
+  btn.textContent = label;
+}
+
+// Saspiež un saglabā bildes izvēlētajā mapē; atgriež, cik izdevās saglabāt.
+async function addToFolder(s, folderId, files) {
+  let ok = 0;
+  for (const file of files) {
+    try {
+      const img = await compressImage(file, FOLDER_MAX_SIDE);
+      await db.put('photos', { id: db.uid(), surveyId: s.id, folderId, ...img, caption: '', taken: file.lastModified || Date.now(), created: Date.now() });
+      ok++;
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  if (ok < files.length) toast(`Nesaglabājās ${files.length - ok} no ${files.length} foto. Pārbaudiet brīvo vietu ierīcē.`);
+  if (ok) await saveSurvey(s);
+  return ok;
+}
+
+async function tabFolders(s, tabs) {
+  const folders = await ensureFolders(s);
+  const photos = await folderPhotos(s.id);
+  const total = [...photos.values()].reduce((n, l) => n + l.length, 0);
+  const empty = folders.filter(f => !photos.has(f.id)).length;
+  const row = (id, name) => {
+    const list = photos.get(id) || [];
+    return `
+      <div class="card folder ${list.length ? 'has' : ''}" data-id="${id}">
+        <a href="#/s/${s.id}/f/${id}">
+          ${list.length ? `<img src="${imgUrl(list[list.length - 1].blob)}" alt="" loading="lazy">` : '<span class="ph">📁</span>'}
+          <span class="txt"><b>${esc(name)}</b><span class="muted">${list.length ? `${list.length} foto` : 'nav foto'}</span></span>
+        </a>
+        <label class="btn primary cam" aria-label="Fotografēt mapē ${esc(name)}">📷<input type="file" accept="image/*" capture="environment" hidden></label>
+      </div>`;
+  };
+  $app.innerHTML = `${tabs}
+    <p class="muted" style="margin:0 0 10px">${total} foto · ${empty} no ${folders.length} mapēm vēl tukšas. Spiediet 📷 pie mapes, un bilde uzreiz nonāk tajā.</p>
+    ${row(ROOT, 'Titulbilde (ārpus mapēm)')}
+    ${folders.map(f => row(f.id, f.name)).join('')}
+    <div class="row">
+      <button class="btn" id="addFolder">+ Jauna mape</button>
+      <button class="btn" id="tpl">Lietot šīs mapes arī nākamajiem objektiem</button>
+    </div>
+    <div class="row" style="margin-top:8px"><button class="btn primary" id="pack">Eksportēt visu (ZIP ar mapēm)</button></div>`;
+
+  $app.querySelectorAll('.folder').forEach(el => {
+    el.querySelector('input').onchange = async e => {
+      const files = [...e.target.files];
+      if (!files.length) return;
+      const n = await addToFolder(s, el.dataset.id, files);
+      if (n) toast(`Saglabāts: ${el.querySelector('b').textContent}`);
+      const y = window.scrollY;
+      if (location.hash === `#/s/${s.id}/foto`) { await tabFolders(s, tabs); window.scrollTo(0, y); }
+    };
+  });
+  document.getElementById('pack').onclick = e => exportPackage(s, e.target);
+  document.getElementById('tpl').onclick = () => { saveTemplate(folders); toast('Saglabāts: jaunas apsekošanas sāksies ar šīm mapēm'); };
+  document.getElementById('addFolder').onclick = async () => {
+    const name = askFolderName(folders, '');
+    if (!name) return;
+    const f = { id: db.uid(), name };
+    folders.push(f);
+    await saveSurvey(s);
+    location.hash = `#/s/${s.id}/f/${f.id}`;
+  };
+}
+
+function askFolderName(folders, current, id) {
+  const raw = prompt('Mapes nosaukums', current);
+  if (raw == null) return null;
+  const name = cleanName(raw);
+  if (!name) { toast('Nosaukums nevar būt tukšs'); return null; }
+  if (nameTaken(folders, name, id) || name.toLowerCase() === 'piezimju foto') { toast('Tāda mape jau ir'); return null; }
+  return name;
+}
+
+async function viewFolder(surveyId, folderId) {
+  const s = await db.get('surveys', surveyId);
+  if (!s) { location.hash = '#/'; return; }
+  const folders = await ensureFolders(s);
+  const back = `#/s/${surveyId}/foto`;
+  const folder = folders.find(f => f.id === folderId);
+  if (!folder && folderId !== ROOT) { location.hash = back; return; }
+  const order = [ROOT, ...folders.map(f => f.id)];
+  const pos = order.indexOf(folderId);
+  const href = id => `#/s/${surveyId}/f/${id}`;
+  setHeader(folder ? folder.name : 'Titulbilde', back);
+
+  $app.innerHTML = `
+    <div class="card">
+      <div class="row">
+        <label class="btn primary big">📷 Fotografēt<input type="file" accept="image/*" capture="environment" hidden id="cam"></label>
+        <label class="btn">🖼 No galerijas<input type="file" accept="image/*" multiple hidden id="gal"></label>
+      </div>
+    </div>
+    <div class="card">
+      <h2 id="count"></h2>
+      <div class="photos" id="photos"></div>
+    </div>
+    <div class="row">
+      ${pos > 0 ? `<a class="btn" href="${href(order[pos - 1])}">‹ Iepriekšējā mape</a>` : ''}
+      ${pos < order.length - 1 ? `<a class="btn" href="${href(order[pos + 1])}">Nākamā mape ›</a>` : ''}
+    </div>
+    ${folder ? `<div class="row" style="margin-top:8px">
+      <button class="btn" id="ren">Pārdēvēt mapi</button>
+      <button class="btn danger" id="del">Dzēst mapi</button>
+    </div>` : ''}`;
+
+  const $photos = document.getElementById('photos');
+  const $count = document.getElementById('count');
+  const pending = new Set();
+  onLeave = () => Promise.all([...pending].map(f => f.flush()));
+
+  async function render() {
+    const list = (await folderPhotos(surveyId)).get(folderId) || [];
+    if (!$photos.isConnected) return; // lietotājs jau atvēris citu skatu
+    $count.textContent = list.length ? `${list.length} foto` : 'Šajā mapē vēl nav foto';
+    const targets = [[ROOT, 'Titulbilde'], ...folders.map(f => [f.id, f.name])].filter(([id]) => id !== folderId)
+      .map(([id, name]) => `<option value="${id}">${esc(name)}</option>`).join('');
+    $photos.innerHTML = list.map(p => `
+      <div class="photo" data-id="${p.id}">
+        <img src="${imgUrl(p.blob)}" alt="" loading="lazy">
+        <button class="x" type="button" aria-label="Dzēst foto">✕</button>
+        <input type="text" placeholder="Paraksts (nav obligāts)" value="${esc(p.caption || '')}">
+        <select aria-label="Pārvietot uz citu mapi"><option value="">Pārvietot uz…</option>${targets}</select>
+      </div>`).join('');
+    $photos.querySelectorAll('.photo').forEach(el => {
+      const p = list.find(x => x.id === el.dataset.id);
+      const saveCap = debounce(async () => { pending.delete(saveCap); await db.put('photos', p); flashSaved(); });
+      el.querySelector('input').oninput = e => { p.caption = e.target.value; pending.add(saveCap); saveCap(); };
+      el.querySelector('.x').onclick = async () => {
+        if (!confirm('Dzēst šo foto?')) return;
+        saveCap.cancel();
+        pending.delete(saveCap);
+        await db.remove('photos', p.id);
+        render();
+      };
+      el.querySelector('select').onchange = async e => {
+        saveCap.cancel();
+        pending.delete(saveCap);
+        p.folderId = e.target.value;
+        await db.put('photos', p);
+        toast('Foto pārvietots');
+        render();
+      };
+    });
+  }
+
+  for (const id of ['cam', 'gal']) {
+    document.getElementById(id).onchange = async e => {
+      const files = [...e.target.files];
+      e.target.value = '';
+      await Promise.all([...pending].map(f => f.flush()));
+      await addToFolder(s, folderId, files);
+      render();
+    };
+  }
+  if (folder) {
+    document.getElementById('ren').onclick = async () => {
+      const name = askFolderName(folders, folder.name, folder.id);
+      if (!name) return;
+      folder.name = name;
+      await saveSurvey(s);
+      setHeader(name, back);
+    };
+    document.getElementById('del').onclick = async () => {
+      const list = (await folderPhotos(surveyId)).get(folderId) || [];
+      if (!confirm(list.length ? `Dzēst mapi „${folder.name}” un tās ${list.length} foto? To nevar atsaukt.` : `Dzēst tukšo mapi „${folder.name}”?`)) return;
+      onLeave = null;
+      pending.forEach(f => f.cancel());
+      for (const p of list) await db.remove('photos', p.id);
+      s.folders = folders.filter(f => f.id !== folderId);
+      await saveSurvey(s);
+      location.hash = back;
+    };
+  }
+  await render();
 }
 
 // ---------- Piezīmes redaktors ----------
@@ -435,6 +644,7 @@ async function viewNote(surveyId, rawNoteId) {
   field('del').onclick = async () => {
     if (!confirm('Dzēst šo piezīmi ar tās foto?')) return;
     onLeave = null;
+    save.cancel(); // citādi aizkavētā saglabāšana piezīmi atjaunotu
     await db.deleteNote(n.id);
     location.hash = back;
   };

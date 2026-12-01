@@ -42,7 +42,13 @@ export function uid() {
 }
 
 export async function put(name, value) {
-  return done((await store(name, 'readwrite')).put(value));
+  const tx = (await open()).transaction(name, 'readwrite');
+  tx.objectStore(name).put(value);
+  // Gaida transakcijas beigas: vietas trūkuma kļūda var parādīties tikai tad.
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = tx.onabort = () => reject(tx.error);
+  });
 }
 
 export async function get(name, id) {
@@ -87,14 +93,17 @@ async function dataUrlToBlob(url) {
   return (await fetch(url)).blob();
 }
 
+// Atgriež JSON kā Blob, saliktu pa daļām, lai simti foto neveidotu vienu milzu tekstu.
 export async function exportSurvey(surveyId) {
   const survey = await get('surveys', surveyId);
   const notes = await byIndex('notes', 'surveyId', surveyId);
-  const photos = [];
-  for (const p of await byIndex('photos', 'surveyId', surveyId)) {
-    photos.push({ ...p, blob: undefined, data: await blobToDataUrl(p.blob) });
+  const parts = [`{"format":"apsekosanas-piezimes","version":1,"survey":${JSON.stringify(survey)},"notes":${JSON.stringify(notes)},"photos":[`];
+  for (const [i, p] of (await byIndex('photos', 'surveyId', surveyId)).entries()) {
+    const json = JSON.stringify({ ...p, blob: undefined, data: await blobToDataUrl(p.blob) });
+    parts.push(new Blob([i ? ',' : '', json]));
   }
-  return { format: 'apsekosanas-piezimes', version: 1, survey, notes, photos };
+  parts.push(']}');
+  return new Blob(parts, { type: 'application/json' });
 }
 
 // Ievada eksportēto failu. Ja tāds objekts jau ir ierīcē, to aizstāj ar jauno versiju.
